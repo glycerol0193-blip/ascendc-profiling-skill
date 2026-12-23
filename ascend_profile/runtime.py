@@ -113,8 +113,19 @@ class Task:
 
     def fields(self) -> dict:
         return {k: v for k, v in vars(self).items() if k != "raw" and v is not None} | {
-            "duration_us": self.duration_us
+            "duration_us": self.duration_us,
+            "raw_ref": self.locator(),
         }
+
+    def locator(self, column=None):
+        if self.source == "db":
+            return {"path": self.file, "table": "TASK", "key": {"globalTaskId": self.row}}
+        if self.source == "hardware":
+            return {"path": self.file, "event": self.row}
+        ref = {"path": self.file, "row": self.row}
+        if column is not None:
+            ref["column"] = column
+        return ref
 
 
 def _text_task(kind: str, path: Path, row: int, data: dict) -> Task:
@@ -271,7 +282,7 @@ def coalesce(intervals):
     return result
 
 
-def summarize(tasks: Iterable[Task], *, by_capture=False) -> list[dict]:
+def summarize(tasks: Iterable[Task], *, by_capture=False, by_launch=False) -> list[dict]:
     """Keep exports, devices, shapes and dispatches separate, even for identical names."""
     groups = defaultdict(list)
     for t in tasks:
@@ -286,7 +297,10 @@ def summarize(tasks: Iterable[Task], *, by_capture=False) -> list[dict]:
             t.blocks,
             t.mix_blocks,
         )
-        groups[(t.capture, t.device) if by_capture else identity].append(t)
+        identity = (t.capture, t.device) if by_capture else identity
+        if by_launch:
+            identity += (t.launch,)
+        groups[identity].append(t)
     result = []
     for group in groups.values():
         t = group[0]
@@ -304,6 +318,12 @@ def summarize(tasks: Iterable[Task], *, by_capture=False) -> list[dict]:
         item.update(
             capture=t.capture, source=t.source, duration_us=stats(t.duration_us for t in group)
         )
+        if by_launch and t.launch is not None:
+            item["launch"] = t.launch
+        measured = [task for task in group if task.duration_us is not None]
+        if measured:
+            item["max_ref"] = max(measured, key=lambda x: x.duration_us).locator()
+            item["min_ref"] = min(measured, key=lambda x: x.duration_us).locator()
         streams = sorted({r.stream for r in group if r.stream is not None})
         if streams:
             item["streams"] = streams

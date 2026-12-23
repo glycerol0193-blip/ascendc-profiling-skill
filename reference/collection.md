@@ -22,7 +22,7 @@ msopprof --list-sets
 
 `probe` 查询 PATH 上对应工具的 `--help`。参数出现只表示 CLI 认识它，具体 SoC 和构建是否能产出相应数据还要看日志与导出文件。
 
-`collect --out NEW_DIR -- 原生命令` 给工具插入绝对 `--output` 路径，保留其余参数和当前环境。不要再给 profiler 传输出路径。`--dry-run` 放在 `--` 之前，可在没有 CANN 的环境查看参数。也可以直接执行原生命令并把已有输出交给离线工具。
+`collect --out NEW_DIR -- 原生命令` 给工具插入绝对 `--output` 路径，保留其余参数和当前环境。不要再给 profiler 传输出路径。`--workload ID` 可以记录工程定义的负载标识。例如用同一输入清单的版本号标记基线和候选。`--dry-run` 放在 `--` 之前，可在没有 CANN 的环境查看参数。也可以直接执行原生命令并把已有输出交给离线工具。
 
 - `NEW_DIR/data/` 存放原生产物。`capture.log` 保存程序及 profiler 输出。`aprof-run.json` 记录命令、工作目录、退出状态和产物数量。命令行和日志可能包含私有路径或参数，分享前检查。
 - `captured` 表示发现了可识别的产物。确认目标名、实际调用数、输入、频率和核覆盖后再解释数值。`recorded` 表示留下 NPUSim 记录，可继续生成报告。失败采集保留现场，`compare` 会拒绝带失败标记的数据。
@@ -58,8 +58,11 @@ python3 "$AP" metrics profiles/pmu --table PipeUtilization --per-core
 
 - `--kernel-name` 是工具侧的前缀匹配。离线 `--kernel` 用正则。`--launch-skip-before-match` 在匹配前跳过 launch，`--launch-count` 限制采集数量。示例需要应用实际启动足够多的目标 kernel。
 - `--warm-up` 控制 profiler 预热。应用预热、计时迭代、计数器重放分别记录。`--replay-mode` 可选 `kernel`、`application` 或 `range`，有状态更新或多算子依赖时核对重放语义和输出。
-- `--set=default|detailed|full` 是工具预设。`--set` 与 `--aic-metrics` 互斥，也与 `--replay-mode=range` 互斥。查看 `--list-sets` 确认本机展开。部分增强项只写入可视化二进制，离线查询以实际 CSV 为准。
+- `--set=default|detailed|full` 是工具预设。`--set` 与 `--aic-metrics` 互斥，也与 `--replay-mode=range` 互斥。查看 `--list-sets` 确认本机展开。部分增强项只写入 `visualize_data.bin`，用 `inspect` 和 [`raw`](raw.md) 按块读取。
 - 常见组包括 `PipeUtilization`、`Memory`、`MemoryL0`、`MemoryUB`、`ArithmeticUtilization`、`ResourceConflictRatio`、`L2Cache`。按问题选组能减少重放与输出量。
+
+- 已在程序里添加 MSTX 区间的工程，可按 `--mstx=true --mstx-include=RANGE` 选择与该消息匹配的范围。核内打点与跨核流水见[阶段与同步](stages.md)。
+- `--kill=true` 可在收满 `--launch-count` 后提前结束程序。适用于能安全跳过后续工作的独立测试。它可能跳过校验、收尾和文件写入，`collect` 在回执中标明提前退出请求，正确性需单独确认。
 
 参考 [msOpProf 参数和芯片约束](https://github.com/Ascend/msopprof/blob/master/docs/en/user_guide/msopprof_user_guide.md)与[不同调用方式](https://github.com/Ascend/msopprof/blob/master/docs/en/user_guide/msopprof_usage.md)。
 
@@ -82,6 +85,8 @@ python3 "$AP" collect --out profiles/model -- \
 )
 ```
 
+遇到 `aclError:507033`、`107002` 或空 dump，可检查 `readelf -d ./app` 中的 `NEEDED`、`RPATH`、`RUNPATH` 和 `ldd ./app` 实际加载的运行库。真实工程可能固定链接 `libascend_hal.so` 或把 devlib stub 写入搜索路径。此时可在独立构建目录启用工程自身的模拟选项，例如 CATLASS 的 `-DENABLE_SIMULATOR=True`。支持对应开关的 ASC 工程可以检查 `CMAKE_ASC_RUN_MODE=sim`。只在确认冲突后调整链接设置。使用优化编译加 `-g` 并保留设备行表，检查 Release 链接是否用 `-s` 去掉了符号。
+
 950 上由 `--soc-version` 指定型号。模型库加载配置限于相应的仿真进程。保留编译优化并为 device 代码增加 `-g`，有助于源码定位。参考 [Simulator 命令](https://github.com/Ascend/msopprof/blob/master/docs/en/user_guide/msopprof_simulator_user_guide.md)。
 
 ## NPUSim
@@ -101,6 +106,8 @@ python3 "$AP" timeline profiles/sim950 --core 0
 python3 "$AP" collect --out profiles/sim950_view -- \
   npusim report -e "$RECORD_DIR" -n 0
 ```
+
+需要合并图或 smart pipe 时，先用 `probe npusim-report` 查看 `-m`、`--smart-pipes` 的可用性。明确传入 `-n` 选取记录范围。离线 `timeline --smart` 使用 smart 视图，避免重复统计同一段工作。
 
 参考 [NPUSim 使用指南](https://gitcode.com/cann/npu-simulator/blob/master/docs/zh/user_guide/01_user_guide.md)。
 

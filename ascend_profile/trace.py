@@ -5,14 +5,19 @@ from __future__ import annotations
 import math
 import re
 from collections import defaultdict
-from dataclasses import asdict, dataclass, field
+from dataclasses import dataclass, field, fields
 from pathlib import Path
 
 from .event_reader import event_source
 from .packed import Member
+from .raw import reference
 from .reports import Report, core_matches, discover
+from .visual import Block, blocks
 
-_NPU = re.compile(r"(?:trace_core|core_)(\d+)(?:_tracing_report)?(?:_(\d+))?\.json", re.IGNORECASE)
+_NPU = re.compile(
+    r"(?:trace_core|core_)(\d+)(?:_(?:smart_pipe|tracing)(?:_report)?)?(?:_(\d+))?(?:_smart_pipe)?\.json",
+    re.IGNORECASE,
+)
 _CORE = re.compile(r"core\d+(?:\.(?:vec|cube)core\d+)?$", re.IGNORECASE)
 _ALIASES = {"VEC": "VECTOR", "FIXP": "FIXPIPE", "MATRIX": "CUBE"}
 _SCALE = {"us": 1.0, "ns": 1e-3, "ps": 1e-6, "ms": 1000.0}
@@ -32,9 +37,37 @@ class Event:
     detail: str | None = None
     flow_id: str | None = None
     track: str | None = None
+    phase: str = "X"
+    kind: str = "interval"
+    ts: int | float | str | None = None
+    dur: int | float | str | None = None
+    instr_id: int | str | None = None
+    wait_time: int | float | None = None
+    origin: dict | None = field(default=None, repr=False)
+    end_ref: dict | None = None
+
+    @property
+    def is_sync(self):
+        return bool(
+            re.search(
+                r"(?:^|_)(?:WAIT|SET|BAR|BARRIER|SYNC|PIPEBAR)(?:_|$)", self.name, re.IGNORECASE
+            )
+        )
+
+    @property
+    def raw_ref(self):
+        return (self.origin or {"path": self.file}) | {"event": self.index}
 
     def record(self):
-        return {k: v for k, v in asdict(self).items() if v is not None}
+        obj = {
+            f.name: getattr(self, f.name)
+            for f in fields(self)
+            if f.name != "origin" and getattr(self, f.name) is not None
+        }
+        obj["raw_ref"] = self.raw_ref
+        if self.kind == "interval":
+            obj["duration_us"] = self.end_us - self.start_us
+        return obj
 
 
 @dataclass
@@ -44,10 +77,18 @@ class Trace:
     units: dict[str, dict] = field(default_factory=dict)
     warnings: list[str] = field(default_factory=list)
     window: tuple[float, float] | None = None
+    instants: list[Event] = field(default_factory=list)
+    links: list[dict] = field(default_factory=list)
 
 
-def _inputs(report: Report, core: str | None):
-    paths = report.get("trace")
+def _inputs(report: Report, core: str | None, smart=False):
+    if smart and not report.get("smart"):
+        raise ValueError("No smart pipe trace in the selected report")
+    paths = report.get("smart") if smart else (report.get("trace") or report.get("smart"))
+    if not paths:
+        paths = [b for path in report.get("visual") for b in blocks(path) if b.tag == 2]
+        if len(paths) > 1:
+            raise ValueError("Multiple embedded traces. Select a single visualization file.")
     if not paths:
         if report.get("hardware"):
             raise ValueError(
@@ -107,6 +148,8 @@ def _unit(path, header, requested, ghz):
         name, origin = declared, "trace header"
     elif _NPU.match(path.name) or path.name.startswith(("trace_chip", "trace_allchips")):
         name, origin = "us", "npusim Chrome export"
+    elif isinstance(path, Block) and path.tag == 2:
+        name, origin = "us", "msopprof embedded simulation"
     elif (
         header.get("profilingType") == "op"
         and header.get("schemaVersion") in (1, 2)
@@ -168,6 +211,8 @@ def _time(value, file, index):
 
 
 def _source(args):
+    if args.get("trace_start"):
+        return str(args["trace_start"])
     if args.get("code"):
         return str(args["code"])
     file, line = args.get("source"), args.get("line")
@@ -179,6 +224,86 @@ def _source(args):
     return None
 
 
+def physical_core(lane):
+    """Preserve any chip/launch prefix in a merged stream."""
+    return re.sub(r"\.(?:(?:vec|cube)core\d+|AIC\d*|AIV\d*)$", "", lane, flags=re.IGNORECASE)
+
+
+def _instant_kind(process, track, args, name):
+    if "DISPATCH" in (process + " " + track).upper():
+        return "dispatch"
+    if (
+        args.get("instr_id") is not None
+        or args.get("pc") is not None
+        or args.get("pc_addr") is not None
+    ):
+        return "instruction"
+    if name.startswith(("ICACHE", "DCACHE", "TICK_")):
+        return "annotation"
+    return "instant"
+
+
+def _link_flows(result, markers, core):
+    """Pair before clipping. Link spans are distances between markers, never stall times."""
+    groups = defaultdict(list)
+    dispatch = set()
+    for marker in markers:
+        key = (marker["scope"], marker["category"], str(marker["id"]))
+        if marker["id"] is None:
+            key += (marker["index"],)
+        groups[key].append(marker)
+        if marker["phase"] == "s" and "dispatch" in (marker["category"] or "").lower():
+            dispatch.add((marker["core"], marker["name"], marker["time_us"]))
+    for point in result.instants:
+        if point.kind == "instant" and (point.core, point.name, point.start_us) in dispatch:
+            point.kind = "dispatch"
+    window = result.window
+    for items in groups.values():
+        # Equal-time dispatch and execution may be serialized in reverse track order.
+        items.sort(key=lambda m: (m["time_us"], "stf".index(m["phase"])))
+        starts = [m for m in items if m["phase"] == "s"]
+        ends = [m for m in items if m["phase"] == "f"]
+        first, last = items[0], items[-1]
+        if first["id"] is None:
+            status = "missing_id"
+        elif len(starts) > 1 or len(ends) > 1:
+            status = "ambiguous"
+        elif not starts:
+            status = "missing_start"
+        elif not ends and last["phase"] == "t":
+            status = "step_only"
+        elif not ends:
+            status = "missing_end"
+        elif first["phase"] != "s" or last["phase"] != "f":
+            status = "reversed"
+        else:
+            status = "paired"
+        if not any(core_matches(m["core"], core) for m in items):
+            continue
+        if window and (last["time_us"] < window[0] or first["time_us"] >= window[1]):
+            continue
+        for m in items:
+            m["pair_status"] = status
+            if core_matches(m["core"], core) and (
+                not window or window[0] <= m["time_us"] < window[1]
+            ):
+                result.flows.append(m)
+        link = {k: first[k] for k in ("category", "name", "id", "scope")}
+        link.update(
+            status=status,
+            markers=items,
+            from_core=starts[0]["core"] if len(starts) == 1 else None,
+            to_core=ends[0]["core"] if len(ends) == 1 else None,
+        )
+        if status == "paired":
+            link["marker_span_us"] = last["time_us"] - first["time_us"]
+        if window:
+            link["crosses_window"] = first["time_us"] < window[0] or last["time_us"] >= window[1]
+        result.links.append(link)
+    result.flows.sort(key=lambda m: m["time_us"])
+    result.links.sort(key=lambda link: link["markers"][0]["time_us"])
+
+
 def read_trace(
     report: Report | str | Path,
     *,
@@ -186,7 +311,14 @@ def read_trace(
     window: tuple[float, float] | None = None,
     time_unit: str | None = None,
     frequency_ghz: float | None = None,
+    smart: bool = False,
+    mark: str | None = None,
+    pad_us: float = 0,
 ) -> Trace:
+    if mark and window:
+        raise ValueError("Choose either a mark or a time range")
+    if not math.isfinite(pad_us) or pad_us < 0 or (pad_us and not mark):
+        raise ValueError("--pad-us requires a mark and a nonnegative margin")
     if not isinstance(report, Report):
         report = discover(report)
     if window and (not all(math.isfinite(x) for x in window) or window[1] <= window[0]):
@@ -195,64 +327,68 @@ def read_trace(
     pending = defaultdict(list)
     unpaired = 0
     processes, threads = {}, {}
-    for p in _inputs(report, core):
+    markers = []
+    for p in _inputs(report, core, smart):
         header, names, lanes, events = event_source(p)
         scale, provenance = _unit(p, header, time_unit, frequency_ghz)
         file = str(p)
+        origin = reference(p)
         result.units[file] = provenance
-        # A sharded NPUSim trace may put all thread metadata in the first shard.
         shard = _NPU.match(p.name)
         group = shard[1] if shard else file
         processes.setdefault(group, {}).update(names)
         threads.setdefault(group, {}).update(lanes)
         for i, e in enumerate(events):
             phase = e.get("ph")
-            if phase not in ("X", "B", "E", "s", "t", "f"):
+            if phase not in ("X", "B", "E", "s", "t", "f", "i", "I"):
                 continue
             pid, tid = str(e.get("pid", "unknown")), str(e.get("tid", "unknown"))
             args = e.get("args") or {}
             if not isinstance(args, dict):
                 raise TypeError(f"{file} event {i}: expected an args object")
-            lane, pipe, raw = _lane(
-                p,
-                pid,
-                tid,
-                processes[group].get(pid, ""),
-                threads[group].get((pid, tid)),
-                args,
-                str(e.get("name", "")),
-            )
+            process = processes[group].get(pid, "")
+            name = str(e.get("name", ""))
+            lane, pipe, raw = _lane(p, pid, tid, process, threads[group].get((pid, tid)), args, name)
+            start = _time(e.get("ts"), file, i) * scale
+            if phase in ("s", "t", "f"):
+                namespace = re.match(r"CHIP\d+\.KERNEL\d+", pid, re.IGNORECASE)
+                markers.append(
+                    {
+                        "core": lane,
+                        "pipe": pipe,
+                        "phase": phase,
+                        "time_us": start,
+                        "ts": e["ts"],
+                        "id": e.get("id"),
+                        "category": e.get("cat"),
+                        "name": name,
+                        "scope": namespace[0] if namespace else group,
+                        "file": file,
+                        "index": i,
+                        "raw_ref": origin | {"event": i},
+                    }
+                )
+                continue
             if not core_matches(lane, core):
                 continue
-            start = _time(e.get("ts"), file, i) * scale
             key = (group, pid, tid)
-            if phase in ("s", "t", "f"):
-                if not window or window[0] <= start < window[1]:
-                    result.flows.append(
-                        {
-                            "core": lane,
-                            "pipe": pipe,
-                            "phase": phase,
-                            "time_us": start,
-                            "id": e.get("id"),
-                            "category": e.get("cat"),
-                            "name": e.get("name"),
-                            "file": file,
-                            "index": i,
-                        }
-                    )
-                continue
             if phase == "E":
                 if not pending[key]:
                     unpaired += 1
                     continue
                 event = pending[key].pop()
                 event.end_us = start
+                event.end_ref = origin | {"event": i}
             else:
+                point = phase in ("i", "I")
                 end = start + _time(e.get("dur"), file, i) * scale if phase == "X" else start
                 if end < start:
                     raise ValueError(f"{file} event {i}: negative duration")
-                if phase == "X" and window and (start >= window[1] or end <= window[0]):
+                if (
+                    window
+                    and phase != "B"
+                    and (start >= window[1] or (start < window[0] if point else end <= window[0]))
+                ):
                     continue
                 pc = args.get("pc_addr", args.get("pc"))
                 if isinstance(pc, int):
@@ -260,17 +396,30 @@ def read_trace(
                 event = Event(
                     lane,
                     pipe,
-                    str(e.get("name", "")),
+                    name,
                     start,
                     end,
                     file,
                     i,
-                    str(pc) if pc is not None else None,
-                    _source(args),
-                    args.get("detail") or args.get("instr_text") or args.get("line"),
-                    str(e["id"]) if "id" in e else None,
-                    raw if raw != pipe else None,
+                    pc=str(pc) if pc is not None else None,
+                    source=_source(args),
+                    detail=args.get("detail")
+                    or args.get("instr_text")
+                    or args.get("line")
+                    or args.get("trace_stop"),
+                    flow_id=str(e["id"]) if "id" in e else None,
+                    track=raw if raw != pipe else None,
+                    phase=phase,
+                    ts=e["ts"],
+                    dur=e.get("dur"),
+                    instr_id=args.get("instr_id"),
+                    wait_time=args.get("wait_time"),
+                    origin=origin,
                 )
+                if point:
+                    event.kind = _instant_kind(process, raw, args, name)
+                    result.instants.append(event)
+                    continue
                 if phase == "B":
                     pending[key].append(event)
                     continue
@@ -287,6 +436,27 @@ def read_trace(
         result.warnings.append(
             f"{unpaired} unmatched begin/end events excluded. Trace may be partial."
         )
-    if not result.events:
-        raise ValueError("No complete events match the selected trace, core or time range")
+    if mark:
+        matched = [
+            e
+            for e in result.events
+            if e.pipe == "USERMARK" and re.search(mark, e.name, re.IGNORECASE)
+        ]
+        if len(matched) != 1:
+            raise ValueError(
+                f"Found {len(matched)} matching USERMARK intervals. Select a core or use --range."
+            )
+        selected = matched[0]
+        left, right = selected.start_us - pad_us, selected.end_us + pad_us
+        if right <= left:
+            raise ValueError("Selected mark has no duration. Supply --pad-us.")
+        result.window = (left, right)
+        result.events = [e for e in result.events if e.start_us < right and e.end_us > left]
+        for event in result.events:
+            event.start_us = max(left, event.start_us)
+            event.end_us = min(right, event.end_us)
+        result.instants = [e for e in result.instants if left <= e.start_us < right]
+    _link_flows(result, markers, core)
+    if not (result.events or result.instants or result.links):
+        raise ValueError("No events match the selected trace, core or time range")
     return result

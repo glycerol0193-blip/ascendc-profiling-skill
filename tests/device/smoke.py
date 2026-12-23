@@ -18,6 +18,9 @@ def main():
         "--arch", required=True, help="Bisheng device architecture for the installed chip"
     )
     parser.add_argument("--device", type=int, default=0)
+    parser.add_argument(
+        "--mixed", action="store_true", help="run the dav-2201 mixed GEMM and vector epilogue check"
+    )
     parser.add_argument("--camodel-soc", help="also run msopprof simulator for this A2/A3 SoC")
     parser.add_argument(
         "--npusim", action="store_true", help="also build for dav-3510 and simulate Ascend950"
@@ -26,6 +29,10 @@ def main():
         "--out", type=Path, help="new directory (default: a fresh temporary directory)"
     )
     args = parser.parse_args()
+    if not __debug__:
+        parser.error("Enable assertions when running device checks")
+    if args.mixed and args.arch != "dav-2201":
+        parser.error("The mixed test targets dav-2201")
     home = Path(os.environ["ASCEND_HOME_PATH"])
     if args.out:
         out = args.out.resolve()
@@ -34,7 +41,7 @@ def main():
         out = Path(tempfile.mkdtemp(prefix="profile-"))
     print(f"Artifacts in {out}", flush=True)
 
-    def build(arch, name):
+    def build(arch, name, source="add.asc"):
         subprocess.run(
             [
                 "bisheng",
@@ -44,7 +51,7 @@ def main():
                 "-std=c++17",
                 "-O2",
                 "-g",
-                str(HERE / "add.asc"),
+                str(HERE / source),
                 f"-L{home / 'lib64'}",
                 "-lascendcl",
                 "-o",
@@ -112,6 +119,33 @@ def main():
         assert len(counter) == 4 and all(r["stats"]["n"] == 3 for r in counter)
     delta = run("compare", "base", "repeat", "--json")["rows"]
     assert len(delta) == 1 and delta[0]["status"] == "matched"
+    if args.mixed:
+        build(args.arch, "mixed", "mixed.asc")
+        subprocess.run(["./mixed", device], cwd=out, check=True, timeout=60)
+        board = capture("mixed_board", "msopprof", "--set=full", "./mixed", device)
+        mixed = rows(
+            "metrics", board, "--table", "PipeUtilization", "--select", "ai[cv]_time", "--per-core"
+        )
+        assert {(r["core"], r["role"]) for r in mixed} == {
+            ("0/cube0", "AIC"),
+            ("0/vector0", "AIV"),
+            ("0/vector1", "AIV"),
+        }
+        source = rows("hotspots", board, "--by", "source", "--source-filter", "mixed[.]asc:")[0]
+        ref = source["raw_ref"]
+        val = run(
+            "raw",
+            ref["path"],
+            "--block",
+            ref["block"],
+            "--block-index",
+            ref["block_index"],
+            "--pointer",
+            ref["pointer"],
+            "--json",
+        )["value"]
+        assert val == source["value"] and val > 0
+        assert rows("metrics", board, "--table", "Occupancy", "--select", "cycles")
     if args.camodel_soc:
         model = home / "tools/simulator" / args.camodel_soc / "lib"
         env = dict(os.environ)
@@ -136,6 +170,26 @@ def main():
         pc = hot[0]["example"]["pc"]
         info = run("source", "--json", "--dump", sim, pc)["rows"][0]
         assert info["resolved"] and any("add.asc:" in f["location"] for f in info["frames"])
+        if args.mixed:
+            mix = capture(
+                "mixed_model",
+                "msopprof",
+                "simulator",
+                "--soc-version=" + args.camodel_soc,
+                "--core-id=0",
+                "--timeout=2",
+                "./mixed",
+                env=env,
+            )
+            lanes = rows("timeline", mix, "--pipe", "CUBE|VECTOR")
+            assert len({(r["axis_start_us"], r["axis_end_us"]) for r in lanes}) == 1
+            assert {r["pipe"] for r in lanes if r["union_us"] > 0} == {"CUBE", "VECTOR"}
+            signals = rows("timeline", mix, "--sync", "--name", "CROSS_CORE|WAIT_FLAG_DEV")
+            assert sum(r["intervals"] for r in signals) >= 3
+            assert (
+                rows("timeline", next(mix.rglob("visualize_data.bin")), "--pipe", "CUBE|VECTOR")
+                == lanes
+            )
     if args.npusim:
         build("dav-3510", "add950")
         model = capture(

@@ -1,28 +1,25 @@
 ---
 name: ascendc-profiling
-description: 采集或分析 Ascend C 算子的实机性能、PMU 计数和仿真流水。适用于 msprof、msopprof、msprof op、PyTorch NPU Profiler、CAModel、NPUSim 报告的读取、性能对比、空泡分析和源码热点定位。
+description: 采集或分析 Ascend C 算子的实机耗时、PMU、混核负载、仿真流水和源码热点。支持 msprof、msopprof、msprof op、PyTorch NPU Profiler、CAModel 和 NPUSim 的原始数据与性能对比。
 ---
 
 # AscendC Profiling
 
-`AP` 指向本文件同目录的 `aprof.py`。离线读取只需 Python 3.10+ 标准库，直接输出到终端。已有数据可从任意一条查询开始。
+`AP` 指向本文件旁的 `aprof.py`。离线查询只需 Python 3.10+ 标准库，能直接读取原生报告。从当前问题选择任一入口即可。
 
 | 想知道什么 | 命令 |
 |---|---|
-| 目录有哪些报告 | `python3 "$AP" inspect DIR` |
-| 哪些 kernel 耗时最多 | `python3 "$AP" tasks DIR --top 8` |
-| 某次任务的原始记录 | `python3 "$AP" tasks DIR --kernel REGEX --rows` |
-| 有哪些可查指标 | `python3 "$AP" metrics DIR --fields` |
-| 流水占比和逐核差异 | `python3 "$AP" metrics DIR --select 'vec_ratio|cube_ratio|mte2_ratio' --per-core` |
-| 两份采集的耗时变化 | `python3 "$AP" compare A B` |
-| 仿真中一条流水的空闲区间 | `python3 "$AP" timeline TRACE --pipe VECTOR --gaps --top 5` |
-| 该区间内有哪些指令 | `python3 "$AP" timeline TRACE --range 2.1:2.4 --events` |
-| 热点对应哪段代码 | `python3 "$AP" hotspots TRACE --by source --source-filter 'kernel[.]asc:'` |
+| 有哪些报告和数据块 | `python3 "$AP" inspect PATH` |
+| 查看包内原始值 | `python3 "$AP" raw FILE --member summary.json --pointer /kernel_info` |
+| 耗时最高的 kernel | `python3 "$AP" tasks DIR --top 8` |
+| 可用指标 | `python3 "$AP" metrics DIR --fields` |
+| 最慢的 Cube 或 Vector 核 | `python3 "$AP" metrics DIR --table PipeUtilization --select 'ai[cv]_time' --per-core --sort median` |
+| 两次采集的差异 | `python3 "$AP" compare A B` |
+| 上板源码计数 | `python3 "$AP" hotspots visualize_data.bin --by source` |
+| 同核 Cube / Vector 时序 | `python3 "$AP" timeline TRACE --core 0 --align core` |
+| 指定时间窗内的等待 | `python3 "$AP" timeline TRACE --range 2.1:2.4 --events --name WAIT` |
+| NPUSim 依赖端点 | `python3 "$AP" dependencies REPORT --core 0 --verify-trace` |
 
-`--json` 返回结构化数据，`--all` 取消行数限制。可用 [Python API](reference/analysis.md) 做自定义统计。采集命令和按芯片选择工具见 [采集速查](reference/collection.md)。本机参数可用 `python3 "$AP" probe msopprof --match 'set|replay'` 查询。
+`inspect DIR --files` 列原始路径，`--json` 保留完整字段，`--compact` 去重长字符串，`--all` 取消行数限制。`raw_ref` 可交给 `read_raw` 回查。[原始数据](reference/raw.md) · [统计与 Python API](reference/analysis.md) · [采集参数](reference/collection.md) · [阶段与打点](reference/stages.md)
 
-## 解读口径
-
-- 区分单个 device task、完整调用与端到端时间。检查任务边界、输入和采集范围后再比较。`--launch-count` 是采集上限，应用重复和计数器重放分开看。
-- PMU 占比、仿真区间和实机延迟分别解释。流水可能重叠，空泡内同时出现的活动可用于追查依赖。
-- 区分缺失值与实测零值。逐核结论限于观测范围。字段、单位、符号映射见 [分析速查](reference/analysis.md)。
+实机 task、完整调用、PMU 重放和仿真区间各有范围。`matched` 表示键匹配，`comparison` 说明负载是否可比。同步点、dispatch 和 flow 可能描述同一条指令，流水重叠与等待因果要分开看。

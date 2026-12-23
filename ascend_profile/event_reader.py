@@ -7,6 +7,7 @@ from pathlib import Path
 
 from .packed import Member
 from .reports import open_text
+from .visual import Block
 
 
 class _Reader:
@@ -91,11 +92,11 @@ def stream_events(path, header):
         yield from _Reader(f).parse(header)
 
 
-def event_source(path: Path | Member, *, labels=None):
+def event_source(path: Path | Member | Block, *, labels=None):
     """Resolve metadata before events, even if the producer emits it last."""
     header = {}
     processes, threads = {}, {}
-    size = path.size if isinstance(path, Member) else path.stat().st_size
+    size = path.size if not isinstance(path, Path) else path.stat().st_size
     if size <= 24 * 1024**2 and not path.name.endswith(".gz"):
         with open_text(path) as f:
             data = json.load(f)

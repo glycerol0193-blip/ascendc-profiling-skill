@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import itertools
 import json
 import os
 import re
@@ -42,7 +43,11 @@ def probe(tool, match=None):
         regex = re.compile(match, re.IGNORECASE)
         lines = [line for line in lines if regex.search(line)]
     else:
-        lines = list(dict.fromkeys(re.findall(r"(?<![\w-])--[a-zA-Z][\w-]*", result.stdout)))
+        lines = list(
+            dict.fromkeys(
+                re.findall(r"(?<![\w-])(?:--[a-zA-Z][\w-]*|-[a-zA-Z](?![\w-]))", result.stdout)
+            )
+        )
     return {"tool": tool, "binary": str(Path(binary).resolve()), "options": lines}
 
 
@@ -88,12 +93,21 @@ _FAILURE = re.compile(
 )
 
 
-def collect(output, argv, *, cwd=None, dry_run=False):
+def collect(output, argv, *, cwd=None, dry_run=False, workload=None):
     """Run once in a fresh directory. Save the native log and terminal state even on failure."""
     root = Path(output).expanduser().resolve()
     command = plan(root, argv)
     work = Path(cwd or Path.cwd()).expanduser().resolve()
     result = {"command": command, "cwd": str(work), "output": str(root), "status": "planned"}
+    if workload is not None:
+        if not workload.strip():
+            raise ValueError("Empty workload label")
+        result["workload"] = workload.strip()
+    if "--kill=true" in command or any(
+        a == "--kill" and b == "true" for a, b in itertools.pairwise(command)
+    ):
+        result["early_exit_requested"] = True
+        result["application_validation"] = "unknown (early exit requested)"
     if dry_run:
         return result
     if not work.is_dir():
@@ -146,7 +160,7 @@ def collect(output, argv, *, cwd=None, dry_run=False):
                 raise ValueError(f"No task durations. See {log}")
         elif not any(
             (p.stat().st_size if isinstance(p, Path) else p.size)
-            for kind in ("summary", "trace", "counters")
+            for kind in ("summary", "trace", "counters", "visual", "smart")
             for p in report.get(kind)
         ):
             raise ValueError(f"No nonempty supported report files. See {log}")

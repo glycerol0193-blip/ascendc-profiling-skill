@@ -149,7 +149,10 @@ class RuntimeTests(unittest.TestCase):
         self.assertNotIn("duration_ratio", paired)
         self.assertEqual(paired["right"]["blocks"], "8")
         self.op("A", 14)
-        self.assertAlmostEqual(compare(left, right, pair=True)[0]["duration_ratio"], 2)
+        self.assertNotIn("duration_ratio", compare(left, right, pair=True)[0])
+        self.assertAlmostEqual(
+            compare(left, right, pair=True, workload="same")[0]["duration_ratio"], 2
+        )
         self.assertEqual(
             compare(left, right, pair=True, select="Mix Block")[0]["status"], "unavailable"
         )

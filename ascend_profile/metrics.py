@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import json
+import math
 import re
 from collections import defaultdict
 from collections.abc import Iterator
 from contextlib import closing
 from pathlib import Path
 
+from .raw import pointer_part, reference
 from .reports import (
     EXTRAS,
     Report,
@@ -22,6 +24,7 @@ from .reports import (
     table_name,
 )
 from .runtime import ANY_TASK, Query, Task, clean, database, numeric, read_tasks, stats, summarize
+from .visual_views import matching_tags, visual_values
 
 
 def unit(name: str, raw=None, simulation: bool = False) -> str:
@@ -29,14 +32,22 @@ def unit(name: str, raw=None, simulation: bool = False) -> str:
         ("ai_core_active", "instructions_executed")
     ):
         return "count"
-    if name == "top_level_diagnosis.dominant_pipeline_util":
+    if name == "top_level_diagnosis.dominant_pipeline_util" or re.fullmatch(
+        r"ai[cv]_icache_miss_rate", name
+    ):
         return "fraction"
+    if name in ("Current Freq", "Rated Freq"):
+        return "MHz"
+    if name.endswith(("_instructions", "_fops", "_count", "_number")):
+        return "count"
+    if name.endswith(("_ticks", "_tick")):
+        return "ticks"
     match = re.search(r"\((us|ns|ms|ps|KB|MB|GB|Bytes|GB/s|MB/s|%|MHz|GHz)\)", name, re.IGNORECASE)
     if match:
         return match[1]
     if str(raw).endswith("%"):
         return "%"
-    if name.endswith(("clocks", "_cycles")):
+    if name == "cycles" or name.endswith(("clocks", "_cycles")):
         return "cycles"
     if name.endswith("_ghz"):
         return "GHz"
@@ -53,15 +64,38 @@ def unit(name: str, raw=None, simulation: bool = False) -> str:
     return "raw"
 
 
-def _leaves(value, key=""):
+def _leaves(value, key="", pointer=""):
+    """Keep a display name and a lossless JSON Pointer even for punctuation in keys."""
     if isinstance(value, dict):
         for k, v in value.items():
-            yield from _leaves(v, f"{key}.{k}" if key else k)
+            yield from _leaves(v, f"{key}.{k}" if key else k, pointer + "/" + pointer_part(k))
     elif isinstance(value, list):
         for i, v in enumerate(value):
-            yield from _leaves(v, f"{key}[{i}]")
+            yield from _leaves(v, f"{key}[{i}]", pointer + "/" + str(i))
     else:
-        yield key, value
+        yield key, value, pointer
+
+
+def core_fields(core, block=None, sub=None):
+    if not core:
+        return {}
+    if sub is None:
+        m = re.fullmatch(r"(?:core)?(\d+)[./](.+)", core, re.IGNORECASE)
+        if m:
+            block, sub = m.groups()
+    part = str(sub or core).lower()
+    if part.startswith(("cube", "aic", "matrix")):
+        role = "AIC"
+    elif part.startswith(("vec", "aiv")):
+        role = "AIV"
+    else:
+        role = "unknown"
+    fields = {"role": role, "core": core}
+    if block is not None:
+        fields["block_id"] = str(block)
+    if sub:
+        fields["sub_block_id"] = sub
+    return fields
 
 
 def _model_task(path, info):
@@ -86,7 +120,7 @@ def summaries(report: Report, query: Query = ANY_TASK):
             raise TypeError(f"{path}: no kernel_info in summary")
         task = _model_task(path, info)
         if query.matches(task):
-            yield task, data
+            yield task, path, data
 
 
 def _scope(t: Task) -> dict:
@@ -104,11 +138,11 @@ def _db_pmu(path: Path, tasks: dict):
             "SELECT 1 FROM sqlite_master WHERE type='table' AND name='TASK_PMU_INFO'"
         ).fetchone():
             return
-        sql = """SELECT p.globalTaskId, s.value, p.value FROM TASK_PMU_INFO p
+        sql = """SELECT p.globalTaskId, s.value, p.value, p.name FROM TASK_PMU_INFO p
                  JOIN STRING_IDS s ON p.name=s.id ORDER BY p.globalTaskId, s.value"""
-        for gid, name, value in db.execute(sql):
+        for gid, name, value, metric_id in db.execute(sql):
             if gid in tasks:
-                yield tasks[gid], name, value
+                yield tasks[gid], name, (value, metric_id)
 
 
 def _counters(report):
@@ -117,7 +151,9 @@ def _counters(report):
     return report.get("counters")
 
 
-def field_names(report, query=ANY_TASK, *, source="auto", table=None, core=None, select=None):
+def field_names(
+    report, query=ANY_TASK, *, source="auto", table=None, core=None, select=None, role=None
+):
     """Read just CSV headers for an unfiltered query, including tables with no rows."""
     if not isinstance(report, Report):
         report = discover(report)
@@ -125,6 +161,8 @@ def field_names(report, query=ANY_TASK, *, source="auto", table=None, core=None,
     simple = (
         query == ANY_TASK
         and not core
+        and not role
+        and source != "visual"
         and source != "summary"
         and source not in EXTRAS.values()
         and not any(report.get(k) for k in ("summary", *EXTRAS.values()))
@@ -138,10 +176,19 @@ def field_names(report, query=ANY_TASK, *, source="auto", table=None, core=None,
                 for key in csv_fields(path):
                     if re.search(select or "", key, re.IGNORECASE):
                         fields.setdefault(tab, {})[key] = None
+        if source == "auto" and report.get("visual"):
+            fields.update(
+                {
+                    r["table"]: dict.fromkeys(r["fields"])
+                    for r in field_names(report, source="visual", table=table, select=select)
+                }
+            )
     else:
         for row in read_metrics(
             report, query, source=source, table=table or ".*", core=core, select=select
         ):
+            if role and role != row.get("role"):
+                continue
             fields.setdefault(row["table"], {})[row["name"]] = None
     return [{"table": tab, "fields": list(names)} for tab, names in fields.items()]
 
@@ -160,19 +207,75 @@ def read_metrics(
         report = discover(report)
     field_re = re.compile(select or "", re.IGNORECASE)
     table_re = re.compile(table or "", re.IGNORECASE)
+    if source == "visual" or (
+        source == "auto"
+        and report.get("visual")
+        and (report.root.is_file() or table or not (report.runtime() or report.get("counters")))
+    ):
+        tags = matching_tags(table_re)
+        if not table:
+            tags = tags - {8, 14}
+        for path in report.get("visual") if tags else ():
+            for scope, section, tab, name, raw, ptr, lane, native_unit in visual_values(path, tags):
+                if not field_re.search(name) or (core and not core_matches(lane or "", core)):
+                    continue
+                if query.kernel and not re.search(query.kernel, scope["kernel"], re.IGNORECASE):
+                    continue
+                if any(
+                    getattr(query, k) is not None and getattr(query, k) != scope.get(k)
+                    for k in ("device", "launch", "task", "stream")
+                ):
+                    continue
+                value = numeric(raw)
+                state = (
+                    "number" if value is not None else ("missing" if clean(raw) is None else "text")
+                )
+                yield (
+                    scope
+                    | core_fields(lane)
+                    | {
+                        "name": name,
+                        "table": tab,
+                        "value": value,
+                        "raw": raw,
+                        "state": state,
+                        "file": str(path),
+                        "row": None,
+                        "raw_ref": reference(section, pointer=ptr),
+                        "unit": native_unit or unit(name, raw),
+                        "block_index": section.ordinal,
+                    }
+                )
+        if source == "visual":
+            return
 
-    def emit(t, tab, path, row, data, core_id=None):
+    def emit(t, tab, path, row, data, core_id=None, block=None, sub=None):
         if not table_re.search(tab) or (core and not core_matches(core_id or "", core)):
             return
-        base = _scope(t) | {"file": str(path), "row": row, "table": tab}
+        base = (
+            _scope(t)
+            | {"file": str(path), "row": row, "table": tab}
+            | core_fields(core_id, block, sub)
+        )
         for key in ("task", "launch", "stream"):
             if getattr(t, key) is not None:
                 base[key] = getattr(t, key)
-        if core_id is not None:
-            base["core"] = core_id
-        for name, raw in data:
+        for name, raw, *pos in data:
             if not field_re.search(name):
                 continue
+            if pos:
+                ref = reference(path, pointer=pos[0])
+            elif tab == "TASK_PMU_INFO":
+                ref = reference(
+                    path, table=tab, key={"globalTaskId": row, "name": raw[1]}, column="value"
+                )
+                raw = raw[0]
+            elif tab == t.source and tab in ("db", "hardware"):
+                ref = t.locator()
+            else:
+                ref = reference(path, row=row, column=name)
+            if isinstance(raw, float) and not math.isfinite(raw):
+                raw = str(raw)
             value = numeric(raw)
             state = "number" if value is not None else ("missing" if clean(raw) is None else "text")
             yield dict(
@@ -181,12 +284,13 @@ def read_metrics(
                 value=value,
                 raw=raw,
                 state=state,
+                raw_ref=ref,
                 unit=unit(name, raw, t.source == "summary"),
             )
 
     if source in ("auto", "summary") and not core and table_re.search("summary"):
-        for t, data in summaries(report, query):
-            yield from emit(t, "summary", t.file, None, _leaves(data))
+        for t, path, data in summaries(report, query):
+            yield from emit(t, "summary", path, None, _leaves(data))
 
     if source == "summary":
         return
@@ -217,18 +321,22 @@ def read_metrics(
                     if event.get("ph") != "X":
                         continue
                     label = f"core{event['pid']}.{event['name']}"
-                    data = {
-                        "start_us": event["ts"],
-                        "span_us": event["dur"],
-                        "utilization": (event.get("args") or {}).get("utilization"),
-                    }
-                    yield from emit(t, tab, path, i, data.items(), label)
-            elif tab == "bubbles":
+                    loc = f"/traceEvents/{i}/"
+                    data = [
+                        ("start_us", event["ts"], loc + "ts"),
+                        ("span_us", event["dur"], loc + "dur"),
+                    ]
+                    if "utilization" in (event.get("args") or {}):
+                        data.append(
+                            ("utilization", event["args"]["utilization"], loc + "args/utilization")
+                        )
+                    yield from emit(t, tab, path, i, data, label)
+            elif tab in ("bubbles", "bubble_detail"):
                 if not isinstance(contents, list):
                     raise ValueError(f"{path}: expected a list of per-core summaries")
                 for i, record in enumerate(contents):
                     label = f"core{record['core_id']}.{record['core_type']}"
-                    yield from emit(t, tab, path, i, _leaves(record), label)
+                    yield from emit(t, tab, path, i, _leaves(record, pointer=f"/{i}"), label)
     if source in EXTRAS.values():
         return
     by_folder = defaultdict(list)
@@ -253,6 +361,8 @@ def read_metrics(
     if source not in ("auto", "OpBasicInfo", "counters"):
         return
     for folder, paths in sorted(by_folder.items()):
+        if not any(table_re.search(table_name(f)) for f in paths):
+            continue
         candidates = attachments.get(folder, [])
         if len(candidates) > 1:
             raise ValueError(
@@ -279,37 +389,126 @@ def read_metrics(
                 )
                 sub = fields.get("sub_block_id")
                 label = "/".join(x for x in (block, sub) if x) or None
-                yield from emit(t, tab, p, line, fields.items(), label)
+                yield from emit(t, tab, p, line, fields.items(), label, block, sub)
 
 
 IDENTITY = ("domain", "kernel", "device", "kind", "shape", "dtype", "layout", "blocks", "mix_blocks")
 
 
-def metric_summary(rows, per_core=False) -> list[dict]:
-    """Reduce numeric observations only within a single scope, table and field."""
-    keys = (*IDENTITY, "capture", "table", "name", "unit")
+def metric_summary(rows, per_core=False, *, group="role", by_launch=False):
+    """Pool comparable observations. Mixing sub-core roles requires explicit opt-in."""
+    if group not in ("role", "sub-block", "all"):
+        raise ValueError("Choose group role, sub-block or all")
+    keys = (*IDENTITY, "capture", "table", "name", "unit", "block_index")
+    if group != "all" or per_core:
+        keys += ("role",)
+    if group == "sub-block" or per_core:
+        keys += ("sub_block_id",)
     if per_core:
-        keys += ("core",)
+        keys += ("block_id", "core")
+    if by_launch:
+        keys += ("launch",)
     groups = {}
     for row in rows:
         key = tuple(row.get(k) for k in keys)
         if key not in groups:
-            groups[key] = ([], set(), set())
-        values, labels, files = groups[key]
+            groups[key] = ([], set(), set(), {})
+        values, labels, files, extrema = groups[key]
         files.add(row["file"])
         if row["state"] == "text":
             labels.add(str(row["raw"]))
+            if "text" not in extrema:
+                extrema["text"] = row
+            else:
+                extrema["text"] = None
         else:
-            values.append(row["value"])
+            x = row["value"]
+            values.append(x)
+            if x is not None:
+                for label in ("min", "max"):
+                    if label not in extrema or (
+                        x < extrema[label]["value"] if label == "min" else x > extrema[label]["value"]
+                    ):
+                        extrema[label] = row
     result = []
-    for key, (values, labels, files) in groups.items():
+    for key, (values, labels, files, extrema) in groups.items():
         info = {k: v for k, v in zip(keys, key, strict=True) if v is not None}
-        info["stats"] = stats(values)
-        info["files"] = sorted(files)
+        info.update(stats=stats(values), files=sorted(files))
+        if len(values) == 1 and not labels and "max" in extrema:
+            info["raw_ref"] = extrema["max"].get("raw_ref")
+        elif len(labels) == 1 and not values and extrema.get("text"):
+            info["raw_ref"] = extrema["text"].get("raw_ref")
+        for label, r in extrema.items():
+            if not r:
+                continue
+            if "core" in r:
+                info[label + "_core"] = r["core"]
+            if "raw_ref" in r and not info.get("raw_ref"):
+                info[label + "_ref"] = r["raw_ref"]
         if labels:
-            info["labels"] = sorted(labels)[:5]
-            info["label_count"] = len(labels)
+            info.update(labels=sorted(labels)[:5], label_count=len(labels))
         result.append(info)
+    return result
+
+
+def _evidence(report, rec):
+    marker = report.manifest(rec["capture"])
+    cmd = marker.get("command") or []
+    if not isinstance(cmd, list):
+        cmd = []
+    # Only present differences as clues. An opaque executable's positional
+    # arguments need not describe a shape or even an input.
+    return marker.get("workload"), [x for x in cmd if not str(x).startswith("--output=")]
+
+
+def _numeric_tail(cmd):
+    """Give a compact clue for positional shape differences without copying full commands."""
+    args = []
+    for value in reversed(cmd):
+        if not re.fullmatch(r"[0-9.,+-]{1,40}", str(value)):
+            break
+        args.append(str(value))
+        if len(args) == 8:
+            break
+    return " ".join(reversed(args))
+
+
+def _comparability(left, right, x, y, workload):
+    a, cmd_a = _evidence(left, x)
+    b, cmd_b = _evidence(right, y)
+    result = {"comparison": "unverified"}
+    if cmd_a and cmd_b and cmd_a != cmd_b:
+        result["different_args"] = [
+            i for i in range(max(len(cmd_a), len(cmd_b))) if cmd_a[i : i + 1] != cmd_b[i : i + 1]
+        ]
+        tails = (_numeric_tail(cmd_a), _numeric_tail(cmd_b))
+        if all(tails) and tails[0] != tails[1]:
+            result["argument_hint"] = f"{tails[0]} -> {tails[1]}"
+    if a or b:
+        result["workloads"] = [a, b]
+    if len({v for v in (a, b, workload) if v}) > 1:
+        return result | {"comparison": "conflict", "reason": "Different workload identifiers"}
+    if workload or (a and a == b):
+        return result | {
+            "comparison": "verified",
+            "reason": "Declared common workload",
+            "workload": workload or a,
+        }
+    if (
+        all(x.get(k) and x[k] == y.get(k) for k in ("shape", "dtype", "layout"))
+        and "different_args" not in result
+    ):
+        return result | {
+            "comparison": "verified",
+            "reason": "Matching recorded shape, dtype and layout",
+        }
+    result["reason"] = (
+        "Commands differ. Check inputs"
+        if "different_args" in result
+        else "Incomplete workload identity"
+    )
+    if "argument_hint" in result:
+        result["reason"] += " (" + result["argument_hint"] + ")"
     return result
 
 
@@ -325,21 +524,34 @@ def compare(
     stat="median",
     pair=False,
     right_query=None,
+    group="role",
+    role=None,
+    per_core=False,
+    by_launch=False,
+    workload=None,
 ) -> list[dict]:
-    """Align observations by name and workload. Never infer operator boundaries."""
+    """Keep field correspondence independent of workload comparability."""
     if stat not in ("min", "median", "mean", "p90", "max", "sum"):
         raise ValueError("Unknown statistic")
-    if not select and (table or core):
+    if not select and (table or core or per_core or role or group != "role"):
         raise ValueError("Use --select to compare metrics by table or core")
+    if workload is not None and not workload.strip():
+        raise ValueError("Empty workload label")
+    left = left if isinstance(left, Report) else discover(left)
+    right = right if isinstance(right, Report) else discover(right)
+    by_launch = by_launch or per_core
 
     def collect(path, q):
         report = path if isinstance(path, Report) else discover(path)
         if report.incomplete:
             raise ValueError(f"{report.root}: cannot compare failed/incomplete collections")
         if select:
-            values = metric_summary(
-                read_metrics(report, q, source=source, select=select, table=table, core=core)
+            measurements = read_metrics(
+                report, q, source=source, select=select, table=table, core=core
             )
+            if role:
+                measurements = (m for m in measurements if m.get("role") == role)
+            values = metric_summary(measurements, per_core=per_core, group=group, by_launch=by_launch)
         else:
             values = [
                 dict(
@@ -350,7 +562,7 @@ def compare(
                     unit="us",
                     stats=s["duration_us"],
                 )
-                for s in summarize(read_tasks(report, q, source))
+                for s in summarize(read_tasks(report, q, source), by_launch=by_launch)
             ]
         if not values:
             raise ValueError(f"{report.root}: no matching data. For summary.json select a metric.")
@@ -361,7 +573,22 @@ def compare(
             # Tiling and task type may be the changes under test. Expose, don't match on them.
             key = tuple(
                 v.get(k)
-                for k in ("domain", "table", "name", "unit", "device", "shape", "dtype", "layout")
+                for k in (
+                    "domain",
+                    "table",
+                    "name",
+                    "unit",
+                    "device",
+                    "shape",
+                    "dtype",
+                    "layout",
+                    "role",
+                    "block_id",
+                    "sub_block_id",
+                    "core",
+                    "launch",
+                    "block_index",
+                )
             )
             if not pair:
                 key += (v["kernel"],)
@@ -390,15 +617,31 @@ def compare(
             "left": x,
             "right": y,
         }
+        item.update(
+            {k: base[k] for k in ("role", "core", "block_id", "sub_block_id", "launch") if k in base}
+        )
+        item["comparison"] = "not_paired"
         if x is None or y is None:
             item["status"] = "left_only" if x else "right_only"
         elif old is None or new is None:
             item["status"] = "unavailable"
         else:
-            item.update(
-                status="matched", delta=new - old, delta_pct=(new - old) / old * 100 if old else None
-            )
-            if not select and new > 0 and old > 0:
-                item["duration_ratio"] = old / new
+            item["status"] = "matched"
+            item.update(_comparability(left, right, x, y, workload))
+            if per_core and any(x.get(k) != y.get(k) for k in ("blocks", "mix_blocks", "kind")):
+                item["mapping_changed"] = True
+                if item["comparison"] != "conflict":
+                    item.update(
+                        comparison="unverified",
+                        reason="Dispatch changed. Compare role distributions first",
+                    )
+            if item["comparison"] != "conflict":
+                item["delta"] = new - old
+                if item["comparison"] == "verified":
+                    item["delta_pct"] = (new - old) / old * 100 if old else None
+                    if not select and new > 0 and old > 0:
+                        item["duration_ratio"] = old / new
+                else:
+                    item["delta_pct"] = None
         result.append(item)
     return result

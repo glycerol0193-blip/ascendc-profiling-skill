@@ -5,12 +5,13 @@ from __future__ import annotations
 import itertools
 import math
 import re
+from bisect import bisect_right
 from collections import defaultdict
 from pathlib import Path
 
 from .reports import Report, core_matches, csv_rows, discover
 from .runtime import coalesce, numeric
-from .trace import Trace
+from .trace import Trace, physical_core
 
 
 def _length(intervals):
@@ -35,9 +36,14 @@ def _matches(pipe, pattern):
     if pattern:
         return bool(re.search(pattern, pipe, re.IGNORECASE))
     # Do not rank aggregate, cache and empty-interval annotation tracks as instructions.
-    return pipe not in {"ALL", "CACHEMISS", "ICACHE", "DCACHE"} and not pipe.endswith(
-        ("BUBBLES", "_DISPATCH")
-    )
+    return pipe not in {
+        "ALL",
+        "CACHEMISS",
+        "ICACHE",
+        "DCACHE",
+        "USERMARK",
+        "MARKER",
+    } and not pipe.endswith(("BUBBLES", "_DISPATCH"))
 
 
 def _cores(trace, pipe=None):
@@ -56,12 +62,29 @@ def _cores(trace, pipe=None):
         yield core, left, right, events, {p: coalesce(iv) for p, iv in pipes.items()}
 
 
-def timeline(trace: Trace, *, pipe=None, width=0) -> list[dict]:
-    """Elapsed-time union per lane. Optional ASCII chart in a common time window per core."""
+def timeline(trace: Trace, *, pipe=None, width=0, align="core") -> list[dict]:
+    """Align the chart independently of the window used for coverage statistics."""
     if not 0 <= width <= 300:
         raise ValueError("Width must be from 0 to 300")
+    if align not in ("lane", "core", "global"):
+        raise ValueError("Choose lane, core or global alignment")
+    cores = list(_cores(trace, pipe))
+    sources = {tuple(re.findall(r"(?:CHIP|KERNEL)\d+", key, re.IGNORECASE)) for key, *_ in cores}
+    if align == "global" and len(sources) > 1:
+        raise ValueError("Choose one chip and launch before global alignment")
+    bounds = {}
+    siblings = defaultdict(dict)
+    for key, left, right, _events, lanes in cores:
+        physical = physical_core(key)
+        scope = {"core": physical, "lane": key, "global": "*"}[align]
+        a, b = bounds.get(scope, (left, right))
+        bounds[scope] = (min(left, a), max(right, b))
+        siblings[physical][key] = lanes
     result = []
-    for core, start, end, _, lanes in _cores(trace, pipe):
+    for core, start, end, _events, lanes in cores:
+        physical = physical_core(core)
+        scope = {"core": physical, "lane": core, "global": "*"}[align]
+        left, right = bounds[scope]
         span = end - start
         for name, iv in sorted(lanes.items(), key=lambda kv: _length(kv[1]), reverse=True):
             if not _matches(name, pipe):
@@ -73,6 +96,8 @@ def timeline(trace: Trace, *, pipe=None, width=0) -> list[dict]:
                 "start_us": start,
                 "end_us": end,
                 "span_us": span,
+                "axis_start_us": left,
+                "axis_end_us": right,
                 "union_us": length,
                 "fraction": length / span if span > 0 else None,
             }
@@ -82,13 +107,20 @@ def timeline(trace: Trace, *, pipe=None, width=0) -> list[dict]:
                     for p, other in sorted(lanes.items())
                     if p != name and _matches(p, None)
                 }
-            if width and span > 0:
-                step = span / width
+                if len(siblings[physical]) > 1:
+                    row["sibling_overlap_us"] = {
+                        f"{lane}.{p}": _overlap(iv, v)
+                        for lane, peer in siblings[physical].items()
+                        if lane != core
+                        for p, v in peer.items()
+                        if _matches(p, pipe)
+                    }
+            if width and right > left:
+                step = (right - left) / width
                 chart = []
-                # Sweep each lane once, including intervals spanning bin edges.
                 i = 0
                 for k in range(width):
-                    a, b = start + k * step, start + (k + 1) * step
+                    a, b = left + k * step, left + (k + 1) * step
                     while i < len(iv) and iv[i][1] <= a:
                         i += 1
                     j, elapsed = i, 0.0
@@ -109,8 +141,75 @@ def timeline(trace: Trace, *, pipe=None, width=0) -> list[dict]:
     return result
 
 
-def gaps(trace: Trace, *, pipe: str, limit: int | None = 10) -> list[dict]:
-    """Longest uncovered spans and coincident activity. No causal classification."""
+def _locate(ordered, starts, ts):
+    i = bisect_right(starts, ts) - 1
+    if i >= 0 and ts < ordered[i]["end_us"]:
+        return ordered[i]
+    return None
+
+
+def _evidence(trace, by_core, lanes):
+    """Index sync points by lane, independently of busy-time intervals."""
+    points = defaultdict(list)
+    markers = defaultdict(list)
+    for e in trace.instants:
+        if e.is_sync and e.kind != "dispatch":
+            points[e.core].append(e)
+    for m in trace.flows:
+        markers[m["core"]].append(m)
+    siblings = defaultdict(list)
+    for core in by_core:
+        siblings[physical_core(core)].append(core)
+    for (core, _name), selected in lanes.items():
+        ordered = sorted(selected, key=lambda r: r["start_us"])
+        starts = [r["start_us"] for r in ordered]
+        for r in ordered:
+            r.update(sync_count=0, sync_points=[], flow_count=0, flow_markers=[], sibling_us={})
+        for e in points[core]:
+            r = _locate(ordered, starts, e.start_us)
+            if r is not None:
+                r["sync_count"] += 1
+                if len(r["sync_points"]) < 3:
+                    r["sync_points"].append(e.record())
+                if "WAIT" in e.name.upper():
+                    r["instant_wait_count"] += 1
+                    if len(r["waits"]) < 3:
+                        r["waits"].append(e.record())
+        for m in markers[core]:
+            r = _locate(ordered, starts, m["time_us"])
+            if r is not None:
+                r["flow_count"] += 1
+                if len(r["flow_markers"]) < 3:
+                    r["flow_markers"].append(m)
+        for r in ordered:
+            r["interval_wait_count"] = r["wait_count"]
+            r["wait_count"] += r["instant_wait_count"]
+        for peer in siblings[physical_core(core)]:
+            if peer == core:
+                continue
+            intervals = defaultdict(list)
+            for e in by_core[peer]:
+                if _matches(e.pipe, None):
+                    intervals[e.pipe].append((e.start_us, e.end_us))
+            for pipe, items in intervals.items():
+                i = 0
+                for a, b in coalesce(items):
+                    while i < len(ordered) and ordered[i]["end_us"] <= a:
+                        i += 1
+                    j = i
+                    while j < len(ordered) and ordered[j]["start_us"] < b:
+                        g = ordered[j]
+                        delta = min(b, g["end_us"]) - max(a, g["start_us"])
+                        if delta > 0:
+                            label = f"{peer}.{pipe}"
+                            g["sibling_us"][label] = g["sibling_us"].get(label, 0.0) + delta
+                        j += 1
+
+
+def gaps(trace: Trace, *, pipe: str, limit: int | None = 10, phase=None) -> list[dict]:
+    """Find gaps, then classify coincident evidence without assigning causes."""
+    if phase not in (None, "internal", "leading", "trailing"):
+        raise ValueError("Unknown gap phase")
     candidates, by_core = [], {}
     for core, start, end, events, lanes in _cores(trace, pipe):
         by_core[core] = events
@@ -120,13 +219,13 @@ def gaps(trace: Trace, *, pipe: str, limit: int | None = 10) -> list[dict]:
             bounds = [("leading", start, iv[0][0])]
             bounds.extend(("internal", a[1], b[0]) for a, b in itertools.pairwise(iv))
             bounds.append(("trailing", iv[-1][1], end))
-            for phase, a, b in bounds:
-                if b > a:
+            for position, a, b in bounds:
+                if b > a and (not phase or position == phase):
                     candidates.append(
                         {
                             "core": core,
                             "pipe": name,
-                            "phase": phase,
+                            "phase": position,
                             "start_us": a,
                             "end_us": b,
                             "duration_us": b - a,
@@ -143,6 +242,7 @@ def gaps(trace: Trace, *, pipe: str, limit: int | None = 10) -> list[dict]:
         intervals = [defaultdict(list) for _ in ordered]
         longest = [{} for _ in ordered]
         for r in ordered:
+            r["instant_wait_count"] = 0
             r["wait_count"] = 0
             r["waits"] = []
         i = 0
@@ -170,6 +270,7 @@ def gaps(trace: Trace, *, pipe: str, limit: int | None = 10) -> list[dict]:
                 {"pipe": e.pipe, "instruction": e.name, "pc": e.pc, "index": e.index, "file": e.file}
                 for _, e in sorted(representatives.values(), key=lambda x: -x[0])[:3]
             ]
+    _evidence(trace, by_core, lanes)
     return selected
 
 
@@ -179,23 +280,51 @@ def _frame(source, pattern):
     return next((s for s in source.splitlines() if re.search(pattern, s, re.IGNORECASE)), None)
 
 
-def hotspots(trace: Trace, *, by="instruction", pipe=None, source_filter=None) -> list[dict]:
-    """Rank instructions, program counters, or source locations within a lane."""
+def _source_label(value, pattern, expand):
+    if not value:
+        return None
+    frames = [s for s in value.splitlines() if not pattern or re.search(pattern, s, re.IGNORECASE)]
+    if not frames:
+        return None
+    if expand:
+        return "\n".join(frames)
+    return next(
+        (
+            s
+            for s in frames
+            if not re.search(r":(?:0|\?)(?::\d+)?$", s.strip()) and s.strip() not in ("??", "?", "NA")
+        ),
+        None,
+    )
+
+
+def hotspots(
+    trace: Trace,
+    *,
+    by="instruction",
+    pipe=None,
+    source_filter=None,
+    sort=None,
+    expand_unresolved=False,
+):
+    """Rank positions within lanes. Source rows use interval union by default."""
     if by not in ("pc", "instruction", "source"):
         raise ValueError("Choose pc, instruction or source")
+    order = sort or ("union" if by == "source" else "sum")
+    key_name = {"union": "union_us", "sum": "elapsed_sum_us", "count": "count"}.get(order)
+    if key_name is None:
+        raise ValueError("Choose union, sum or count")
     groups = defaultdict(list)
     for event in trace.events:
         if event.end_us <= event.start_us or not _matches(event.pipe, pipe):
             continue
-        label = {"pc": event.pc, "instruction": event.name, "source": event.source}[by]
-        if source_filter:
-            frame = _frame(event.source, source_filter)
-            if not frame:
-                continue
-            if by == "source":
-                label = frame
-        key = (event.core, event.pipe, label or "<unresolved>")
-        groups[key].append(event)
+        if source_filter and not _frame(event.source, source_filter):
+            continue
+        if by == "source":
+            label = _source_label(event.source, source_filter, expand_unresolved)
+        else:
+            label = event.pc if by == "pc" else event.name
+        groups[event.core, event.pipe, label or "<unresolved>"].append(event)
     rows = []
     for (core, lane, label), events in groups.items():
         iv = [(e.start_us, e.end_us) for e in events]
@@ -211,7 +340,69 @@ def hotspots(trace: Trace, *, by="instruction", pipe=None, source_filter=None) -
                 example=longest.record(),
             )
         )
-    return sorted(rows, key=lambda r: -r["elapsed_sum_us"])
+    return sorted(rows, key=lambda r: (r[by] == "<unresolved>", -r[key_name]))
+
+
+def selected_events(
+    trace, *, pipe=None, name=None, source_filter=None, min_dur=None, include_all=False
+):
+    """Show complete timed events and sync points by default. Preserve raw event types."""
+    if min_dur is not None and (not math.isfinite(min_dur) or min_dur < 0):
+        raise ValueError("--min-dur must be a nonnegative number of microseconds")
+    for e in sorted(itertools.chain(trace.events, trace.instants), key=lambda e: e.start_us):
+        if pipe and not re.search(pipe, e.pipe, re.IGNORECASE):
+            continue
+        if name and not re.search(name, e.name, re.IGNORECASE):
+            continue
+        if min_dur is not None and e.end_us - e.start_us < min_dur:
+            continue
+        if not (include_all or name or source_filter or e.is_sync) and (
+            e.end_us == e.start_us or not _matches(e.pipe, pipe)
+        ):
+            continue
+        frame = _frame(e.source, source_filter) if source_filter else None
+        if source_filter and not frame:
+            continue
+        item = e.record()
+        if frame:
+            item["source"] = frame
+        yield item
+
+
+def sync_summary(trace, *, pipe=None, name=None, source_filter=None):
+    groups = {}
+    for e in itertools.chain(trace.events, trace.instants):
+        if not e.is_sync or (pipe and not re.search(pipe, e.pipe, re.IGNORECASE)):
+            continue
+        if name and not re.search(name, e.name, re.IGNORECASE):
+            continue
+        if source_filter and not _frame(e.source, source_filter):
+            continue
+        key = (physical_core(e.core), e.name)
+        if key not in groups:
+            groups[key] = {
+                "core": key[0],
+                "name": e.name,
+                "intervals": 0,
+                "instructions": 0,
+                "dispatch": 0,
+                "other_points": 0,
+                "wait_known": 0,
+                "wait_positive": 0,
+                "examples": {},
+            }
+        item = groups[key]
+        kind = {"interval": "intervals", "instruction": "instructions", "dispatch": "dispatch"}.get(
+            e.kind, "other_points"
+        )
+        item[kind] += 1
+        if kind == "instructions" and e.wait_time is not None:
+            item["wait_known"] += 1
+            if float(e.wait_time) > 0:
+                item["wait_positive"] += 1
+        if kind not in item["examples"]:
+            item["examples"][kind] = e.raw_ref
+    return list(groups.values())
 
 
 def csv_hotspots(

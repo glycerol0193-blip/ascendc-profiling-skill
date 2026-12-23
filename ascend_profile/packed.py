@@ -1,4 +1,4 @@
-"""Read NPUSim v1 report JSON members in place. No filesystem extraction."""
+"""Bounded, read-only streams for NPUSim v1 report members."""
 
 from __future__ import annotations
 
@@ -12,7 +12,7 @@ _ENTRY = struct.Struct("<8s128sHHIQQ")
 _MAGIC = b"npu-rep\0"
 
 
-class _Slice(io.RawIOBase):
+class Slice(io.RawIOBase):
     def __init__(self, file, start, size):
         self.file = io.FileIO(file, "rb")
         self.file.seek(start)
@@ -26,7 +26,7 @@ class _Slice(io.RawIOBase):
             return 0
         n = self.file.readinto(memoryview(buffer)[: self.remaining])
         if not n:
-            raise OSError("Truncated NPUSim report member")
+            raise OSError("Truncated report section")
         self.remaining -= n
         return n
 
@@ -41,6 +41,7 @@ class Member:
     name: str
     size: int
     start: int
+    kind: int = 2
 
     def __str__(self):
         return f"{self.archive}!{self.name}"
@@ -50,9 +51,18 @@ class Member:
         return self.archive.parent
 
     def open_text(self):
-        return io.TextIOWrapper(
-            io.BufferedReader(_Slice(self.archive, self.start, self.size)), encoding="utf-8-sig"
-        )
+        return io.TextIOWrapper(self.open_binary(), encoding="utf-8-sig", newline="")
+
+    def open_binary(self):
+        return io.BufferedReader(Slice(self.archive, self.start, self.size))
+
+    def reference(self):
+        return {
+            "path": str(self.archive),
+            "member": self.name,
+            "payload_offset": self.start,
+            "payload_bytes": self.size,
+        }
 
 
 def members(path: Path):
@@ -95,5 +105,4 @@ def members(path: Path):
             ):
                 raise ValueError(f"{path}: invalid archive member")
             names.add(name)
-            if typ == 2 and name.endswith(".json"):
-                yield Member(path, name, length, offset)
+            yield Member(path, name, length, offset, typ)

@@ -7,16 +7,19 @@ import gzip
 import json
 import os
 import re
+import sqlite3
 from collections import Counter, defaultdict
 from collections.abc import Iterator
+from contextlib import closing
 from dataclasses import dataclass, field
 from pathlib import Path
 
 from .packed import Member, members
+from .visual import Block
 
 
-def open_text(path: Path | Member):
-    if isinstance(path, Member):
+def open_text(path: Path | Member | Block):
+    if isinstance(path, (Member, Block)):
         return path.open_text()
     opener = gzip.open if path.suffix.lower() == ".gz" else open
     return opener(path, "rt", encoding="utf-8-sig", newline="")
@@ -68,6 +71,11 @@ EXTRAS = {
     "aicore_utilization.json": "utilization",
     "roofline.json": "roofline",
     "bubble_report_summary.json": "bubbles",
+    "bubble_report_detailed.json": "bubble_detail",
+}
+DIAGNOSTICS = {
+    "sync_instruction_detection_report.txt": "sync_check",
+    "data_race_detection_report.txt": "race_check",
 }
 TABLES = {
     "PipeUtilization",
@@ -93,6 +101,16 @@ TRACE = re.compile(
 
 def classify(path: Path, explicit: bool = False) -> str | None:
     name = path.name.lower().removesuffix(".gz")
+    if name == "visualize_data.bin":
+        return "visual"
+    if name in DIAGNOSTICS:
+        return DIAGNOSTICS[name]
+    if re.fullmatch(r"trace_core\d+(?:_\d+)?_smart_pipe(?:_\d+)?\.json", name):
+        return "smart"
+    if name == "pc_start_addr.txt":
+        return "pc_base"
+    if name == "aicore_binary.o":
+        return "device_elf"
     if name.endswith(".csv"):
         stem = table_name(path)
         if name == "summary.csv":
@@ -121,8 +139,21 @@ def classify(path: Path, explicit: bool = False) -> str | None:
                 )
         if stem in TABLES or explicit:
             return "counters"
-    if name.endswith(".db") and (explicit or name.startswith(("msprof", "ascend_pytorch_profiler"))):
-        return "db"
+    if name.endswith(".db"):
+        if name.startswith(("msprof", "ascend_pytorch_profiler")):
+            return "db"
+        if path.parent.name == "record" and (path.parent / ".soc-version").is_file():
+            return "npusim_db"
+        if explicit:
+            with closing(
+                sqlite3.connect(path.resolve().as_uri() + "?mode=ro&immutable=1", uri=True)
+            ) as db:
+                tables = {
+                    x[0] for x in db.execute("select name from sqlite_master where type='table'")
+                }
+            if "ExecutedInstructions" in tables:
+                return "npusim_db"
+            return "db" if "TASK" in tables else "sqlite"
     if TRACE.fullmatch(path.name):
         return "trace"
     if name == "summary.json":
@@ -171,9 +202,20 @@ class Report:
     files: dict[str, list[Path | Member]] = field(default_factory=dict)
     warnings: list[str] = field(default_factory=list)
     incomplete: bool = False
+    manifests: dict[Path, dict] = field(default_factory=dict)
+    paths: list[Path] = field(default_factory=list)
 
-    def get(self, kind: str) -> list[Path]:
+    def get(self, kind: str) -> list[Path | Member]:
         return self.files.get(kind, [])
+
+    def manifest(self, path):
+        if not self.manifests:
+            return {}
+        p = Path(str(path).split("!", 1)[0]).resolve()
+        for directory in (p, *p.parents):
+            if directory in self.manifests:
+                return self.manifests[directory]
+        return {}
 
     def runtime(self, source: str = "auto") -> list[tuple[str, Path]]:
         if source != "auto":
@@ -202,7 +244,13 @@ class Report:
         return {
             "path": str(self.root),
             "files": {
-                key: {"count": len(paths), "examples": [str(p) for p in paths[:limit]]}
+                key: {
+                    "count": len(paths),
+                    "examples": [str(p) for p in paths[:limit]],
+                    "bytes": sum(
+                        f.size if isinstance(f, Member) else f.stat().st_size for f in paths
+                    ),
+                }
                 for key, paths in sorted(self.files.items())
             },
             "runtime_sources": dict(Counter(k for k, _ in selected)),
@@ -217,7 +265,7 @@ def _path_order(item):
     return tuple((0, int(part)) if part.isdecimal() else (1, part) for part in p.parts)
 
 
-def discover(path: str | Path) -> Report:
+def discover(path: str | Path, *, inventory=False) -> Report:
     root = Path(path).expanduser()
     if not root.exists():
         raise FileNotFoundError(root)
@@ -241,8 +289,12 @@ def discover(path: str | Path) -> Report:
         for base, dirs, names in os.walk(root, onerror=on_error):
             dirs[:] = [d for d in dirs if d not in {".git", "__pycache__", ".venv"}]
             for name in names:
+                if inventory:
+                    report.paths.append(Path(base) / name)
                 if (
                     name.endswith((".csv", ".json", ".gz", ".db", ".npu-rep"))
+                    or name in DIAGNOSTICS
+                    or name in ("visualize_data.bin", "pc_start_addr.txt", "aicore_binary.o")
                     or name == ".soc-version"
                 ):
                     p = Path(base) / name
@@ -250,16 +302,26 @@ def discover(path: str | Path) -> Report:
                         markers.add(p.resolve())
                     else:
                         paths.append(p)
+    if root.is_file():
+        report.paths = [root]
     for p in sorted(paths):
+        if not root.is_file() and (p.is_symlink() or not p.is_file()):
+            continue
         kind = classify(p, root.is_file())
         if kind:
             grouped[kind].append(p)
     for marker in sorted(markers):
-        status = read_json(marker).get("status")
+        info = read_json(marker)
+        report.manifests[marker.parent] = info
+        status = info.get("status")
+        if info.get("early_exit_requested") or "--kill=true" in info.get("command", []):
+            report.warnings.append(
+                f"{marker}: early exit requested. Capture does not establish application validation."
+            )
         if status not in ("captured", "recorded"):
             report.warnings.append(f"{marker}: capture {status}, for inspection only")
             report.incomplete = True
-    if not grouped:
+    if not grouped and not inventory:
         raise ValueError(
             f"{root}: no exported profiling data found. For raw PROF data use msprof --export=on --output=PATH"
         )
@@ -267,11 +329,20 @@ def discover(path: str | Path) -> Report:
     for archive in grouped.get("npu-rep", []):
         if archive.parent in expanded:
             continue
-        for entry in members(archive):
+        try:
+            contents = list(members(archive))
+        except ValueError as error:
+            if not inventory:
+                raise
+            report.warnings.append(str(error))
+            continue
+        for entry in contents:
             if entry.name == "summary.json":
                 grouped["summary"].append(entry)
             elif entry.name in EXTRAS:
                 grouped[EXTRAS[entry.name]].append(entry)
+            elif re.fullmatch(r"core_\d+_smart_pipe_report_\d+\.json", entry.name):
+                grouped["smart"].append(entry)
             elif re.fullmatch(r"core_\d+_tracing_report_\d+\.json", entry.name) or TRACE.fullmatch(
                 entry.name
             ):
