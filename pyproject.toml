@@ -1,0 +1,23 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ascendc-profiling"
+version = "0.1.0"
+description = "Inspect Ascend runtime measurements and simulator traces"
+requires-python = ">=3.10"
+dependencies = []
+
+[project.scripts]
+aprof = "ascend_profile.cli:main"
+
+[tool.setuptools]
+packages = ["ascend_profile"]
+
+[tool.ruff]
+line-length = 102
+target-version = "py310"
+
+[tool.ruff.lint]
+extend-select = ["I", "B"]
